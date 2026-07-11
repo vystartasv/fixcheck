@@ -1,0 +1,78 @@
+name: 'FixCheck PR Energy'
+description: >
+  Score a pull request by how much "energy" it will take to merge.
+  Low energy = likely to merge quickly. High energy = likely to need rework.
+  Flags common Copilot-review findings before a human sees them.
+inputs:
+  github-token:
+    description: 'GitHub token'
+    required: true
+  diff-threshold:
+    description: 'Max lines changed before flagging (default: 100)'
+    required: false
+    default: '100'
+runs:
+  using: 'composite'
+  steps:
+    - name: Check PR diff size
+      shell: bash
+      run: |
+        # Count lines changed
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} | wc -l)
+          if [ "$CHANGED" -gt ${{ inputs.diff-threshold }} ]; then
+            echo "⚠️  DIFF WARNING: $CHANGED lines changed (threshold: ${{ inputs.diff-threshold }})"
+          fi
+        fi
+
+    - name: Check for test files
+      shell: bash
+      run: |
+        # Find source files changed, check if corresponding test exists
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          SRC_FILES=$(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --name-only | grep -E '\.(ts|tsx|js|jsx)$' | grep -v test | grep -v __tests__ | grep -v '.test.' || true)
+          for file in $SRC_FILES; do
+            dir=$(dirname "$file")
+            base=$(basename "$file" .ts)
+            base=$(basename "$base" .tsx)
+            test_file="${dir}/tests/${base}.test.ts"
+            test_file2="${dir}/__tests__/${base}.test.ts"
+            test_file3="${dir}/${base}.test.ts"
+            found=0
+            for tf in "$test_file" "$test_file2" "$test_file3"; do
+              if [ -f "$tf" ]; then found=1; break; fi
+            done
+            if [ "$found" = "0" ]; then
+              echo "⚠️  MISSING TEST: $file has no corresponding test file"
+            fi
+          done
+        fi
+
+    - name: Calculate energy score
+      shell: bash
+      run: |
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          ENERGY=0
+          CHANGED=$(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} | wc -l)
+          [ "$CHANGED" -gt 50 ] && ENERGY=$((ENERGY + 2))
+          [ "$CHANGED" -gt 100 ] && ENERGY=$((ENERGY + 3))
+          [ "$CHANGED" -gt 300 ] && ENERGY=$((ENERGY + 5))
+
+          # Check for structural changes (package.json, config, etc.)
+          CONFIG_FILES=$(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --name-only | grep -E 'package\.json|tsconfig\.json|config/' || true)
+          [ -n "$CONFIG_FILES" ] && ENERGY=$((ENERGY + 3))
+
+          # Check for scope (multiple directories)
+          DIRS=$(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --name-only | xargs -I{} dirname {} | sort -u | wc -l)
+          [ "$DIRS" -gt 3 ] && ENERGY=$((ENERGY + 2))
+
+          # Output
+          echo "PR_ENERGY=$ENERGY" >> $GITHUB_ENV
+          if [ "$ENERGY" -le 3 ]; then
+            echo "🟢 LOW ENERGY ($ENERGY) — should merge smoothly"
+          elif [ "$ENERGY" -le 7 ]; then
+            echo "🟡 MEDIUM ENERGY ($ENERGY) — may need a revision"
+          else
+            echo "🔴 HIGH ENERGY ($ENERGY) — likely to need significant rework"
+          fi
+        fi
