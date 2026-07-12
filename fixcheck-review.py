@@ -94,6 +94,51 @@ class PRReview:
                 self.energy += 2
                 self.warnings.append(f"Config file changed: {f}. Verify no side effects.")
 
+    def check_input_hygiene(self):
+        """Scan for common input-sanitisation bugs Copilot flags."""
+        for f in self.files_changed:
+            if not re.search(r'\.(ts|tsx)$', f):
+                continue
+            fpath = os.path.join(self.args.project_root or '.', f)
+            if not os.path.exists(fpath):
+                continue
+            with open(fpath, 'r') as fh:
+                content = fh.read()
+
+            # Pattern: parameter.value used without ?.trim() (whitespace bypass)
+            raw_uses = re.findall(r'(?:this\._[a-z]+Parameter\.value)\b(?!\?\.trim\(\))', content)
+            for match in raw_uses[:3]:
+                # Check it's used in a context where it needs trimming
+                line_num = content[:content.index(match)].count('\n') + 1
+                line = content.split('\n')[line_num - 1]
+                if 'trim' not in line and '||' not in line:
+                    self.energy += 2
+                    self.warnings.append(f"{f}:{line_num} — {match.strip()} used without ?.trim() or fallback")
+
+            # Pattern: raw variable used when computed variable exists
+            if 'rawSolutionName' in content and 'solutionName' in content:
+                # Check if rawSolutionName is used after solutionName is computed
+                lines = content.split('\n')
+                solution_computed = False
+                for i, line in enumerate(lines):
+                    if 'const solutionName' in line and 'rawSolutionName ||' in line:
+                        solution_computed = True
+                    if 'rawSolutionName' in line and i > 0 and solution_computed:
+                        # Check this isn't the computation line itself
+                        if 'solutionName' not in line:
+                            self.energy += 3
+                            self.warnings.append(f"{f}:{i+1} — rawSolutionName used after solutionName computed (likely wrong)")
+
+            # Pattern: startsWith or split without normalization
+            if 'startsWith(spfxVersion)' in content or "startsWith(spfxVersion)" in content:
+                self.energy += 2
+                self.warnings.append(f"{f} — startsWith(spfxVersion) may match too broadly (e.g. '1.2' matches '1.20')")
+
+            # Pattern: split('\\n') without CRLF normalization
+            if re.search(r"split\s*\(\s*['\"]\\\\n['\"]\s*\)", content) and not re.search(r"replace\s*\(\s*/\\\\r\\\\n/g\s*", content):
+                self.energy += 1
+                self.warnings.append(f"{f} — split('\\\\n') without CRLF normalization")
+
     def check_ts_compilation(self):
         """Run tsc --noEmit if available."""
         if not self.args.tsc:
@@ -160,6 +205,7 @@ class PRReview:
         self.run_check("Test coverage", self.check_test_coverage)
         self.run_check("Scope analysis", self.check_scope)
         self.run_check("Config changes", self.check_config_changes)
+        self.run_check("Input hygiene", self.check_input_hygiene)
         if self.args.tsc:
             self.run_check("TypeScript", self.check_ts_compilation)
 
